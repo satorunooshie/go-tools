@@ -34,6 +34,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -90,6 +91,48 @@ func TestProfileFlags(t *testing.T) {
 	res.checkExit(true)
 	if info, err := os.Stat(cpuProfile); err != nil || info.Size() == 0 {
 		t.Errorf("expected non-empty profile file %s, got err=%v", cpuProfile, err)
+	}
+}
+
+func TestSubcommandTelemetry(t *testing.T) {
+	t.Parallel()
+	tree := writeTree(t, "")
+
+	for _, tc := range []struct {
+		args []string
+		want string // empty expects no gopls/subcommand: counter
+	}{
+		{[]string{"version"}, "gopls/subcommand:version"},
+		// Argument validation happens inside Run, so missing-arg errors still count.
+		{[]string{"definition"}, "gopls/subcommand:definition"},
+		{[]string{"inspect"}, "gopls/subcommand:inspect"},
+		{[]string{"references"}, "gopls/subcommand:references"},
+		{[]string{"remote", "debug", "a", "b"}, "gopls/subcommand:remote-debug"},
+		{[]string{"nosuchcmd"}, ""},
+		{[]string{"remote", "nosuchsubcmd"}, ""},
+		{[]string{"version", "-h"}, ""},
+		{[]string{"version", "-nosuchflag"}, ""},
+		{[]string{"serve", "extra"}, ""},
+	} {
+		t.Run(strings.Join(tc.args, "_"), func(t *testing.T) {
+			t.Parallel()
+			res := goplsWithEnv(t, tree, []string{"GODEBUG=countertrace=1"}, tc.args...)
+			var got []string
+			for line := range strings.Lines(res.stderr) {
+				if name, ok := strings.CutPrefix(line, `counter: Add "`); ok {
+					if name, ok := strings.CutSuffix(name, "\" += 1\n"); ok && strings.HasPrefix(name, "gopls/subcommand:") {
+						got = append(got, name)
+					}
+				}
+			}
+			var want []string
+			if tc.want != "" {
+				want = []string{tc.want}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("subcommand counters = %v, want %v\nstderr:\n%s", got, want, res.stderr)
+			}
+		})
 	}
 }
 
@@ -896,12 +939,150 @@ func oldname() {}
 		res.checkExit(false)
 		res.checkStderr(`cannot rename package: module path .* same as the package path, so .* no effect`)
 	}
-	// success, func oldname (and -diff)
+	// success, func oldname (and -diff) via position shorthand
 	{
 		res := gopls(t, tree, "rename", "-diff", "a.go:2:9", "newname")
 		res.checkExit(true)
 		res.checkStdout(regexp.QuoteMeta("-func oldname() {}"))
 		res.checkStdout(regexp.QuoteMeta("+func newname() {}"))
+	}
+	// default (no write/output flags) emits unified diff instead of whole files
+	{
+		res := gopls(t, tree, "rename", "a.go:2:9", "newname")
+		res.checkExit(true)
+		res.checkStdout(regexp.QuoteMeta("-func oldname() {}"))
+		res.checkStdout(regexp.QuoteMeta("+func newname() {}"))
+		checkContent(t, filepath.Join(tree, "a.go"), "package a\nfunc oldname() {}\n")
+	}
+	// flag and argument conflict errors
+	{
+		res := gopls(t, tree, "rename", "-pos=a.go:2:9")
+		res.checkExit(false)
+		res.checkStderr("expects 1 argument")
+	}
+	{
+		res := gopls(t, tree, "rename", "-pos=a.go:2:9", "a.go:2:9", "newname")
+		res.checkExit(false)
+		res.checkStderr("cannot specify both -pos and a position argument")
+	}
+	{
+		res := gopls(t, tree, "rename", "-pkg=example.com", "a.go:2:9", "newname")
+		res.checkExit(false)
+		res.checkStderr("cannot use -pkg with a position argument")
+	}
+	{
+		res := gopls(t, tree, "rename", "-pkg=example.com", "-pos=a.go:2:9", "newname")
+		res.checkExit(false)
+		res.checkStderr("cannot use -pkg with -pos without a target symbol")
+	}
+	{
+		res := gopls(t, tree, "rename", "a.go:", "newname")
+		res.checkExit(false)
+		res.checkStderr("invalid span")
+	}
+
+	// Symbol-addressed, -pos, and -json rename across packages.
+	multi := writeTree(t, `
+-- go.mod --
+module example.com
+go 1.18
+-- a/a.go --
+package a
+
+func OldFunc() {
+	localVar := 1
+	_ = localVar
+}
+-- b/b.go --
+package b
+
+import "example.com/a"
+
+func Caller() {
+	a.OldFunc()
+}
+`)
+	aFile := filepath.Join(multi, "a", "a.go")
+	bFile := filepath.Join(multi, "b", "b.go")
+	// Note: gopls() replaces the temp dir prefix in stdout with "." on Unix
+	// (while JSON-escaped backslashes on Windows keep the full path).
+	editsFor := func(edits map[string][]cmd.TextEditJSON, suffix string) []cmd.TextEditJSON {
+		for k, v := range edits {
+			if strings.HasSuffix(filepath.ToSlash(k), suffix) {
+				return v
+			}
+		}
+		return nil
+	}
+
+	// Qualified symbol target with -json dry-run (does not modify disk).
+	{
+		res := gopls(t, multi, "rename", "-json", "example.com/a.OldFunc", "NewFunc")
+		res.checkExit(true)
+		for _, omitted := range []string{`"renames"`, `"created"`, `"deleted"`} {
+			if strings.Contains(res.stdout, omitted) {
+				t.Errorf("unexpected %s field in JSON output: %s", omitted, res.stdout)
+			}
+		}
+		var got cmd.TransformationJSON
+		if res.toJSON(&got) {
+			if got.Applied {
+				t.Errorf("got Applied=true for dry-run, want false")
+			}
+			if len(got.Edits) != 2 {
+				t.Fatalf("got edits for %d files, want 2: %+v", len(got.Edits), got.Edits)
+			}
+			aEdits := editsFor(got.Edits, "/a/a.go")
+			if len(aEdits) != 1 || aEdits[0].NewText != "NewFunc" ||
+				aEdits[0].Range.Start.Line() != 3 || aEdits[0].Range.Start.Column() != 6 || aEdits[0].Range.Start.Offset() != 16 ||
+				aEdits[0].Range.End.Line() != 3 || aEdits[0].Range.End.Column() != 13 || aEdits[0].Range.End.Offset() != 23 {
+				t.Errorf("unexpected edits for a/a.go: %+v (all: %+v)", aEdits, got.Edits)
+			}
+			bEdits := editsFor(got.Edits, "/b/b.go")
+			if len(bEdits) != 1 || bEdits[0].NewText != "NewFunc" ||
+				bEdits[0].Range.Start.Line() != 6 || bEdits[0].Range.Start.Column() != 4 ||
+				bEdits[0].Range.End.Line() != 6 || bEdits[0].Range.End.Column() != 11 {
+				t.Errorf("unexpected edits for b/b.go: %+v (all: %+v)", bEdits, got.Edits)
+			}
+		}
+		checkContent(t, aFile, "package a\n\nfunc OldFunc() {\n\tlocalVar := 1\n\t_ = localVar\n}\n")
+	}
+
+	// -pkg scoped target with -diff.
+	{
+		res := gopls(t, multi, "rename", "-diff", "-pkg=example.com/a", "OldFunc", "NewFunc")
+		res.checkExit(true)
+		res.checkStdout(regexp.QuoteMeta("-func OldFunc() {"))
+		res.checkStdout(regexp.QuoteMeta("+func NewFunc() {"))
+		res.checkStdout(regexp.QuoteMeta("-\ta.OldFunc()"))
+		res.checkStdout(regexp.QuoteMeta("+\ta.NewFunc()"))
+	}
+
+	// 1-arg -pos point targeting a local variable with -diff.
+	{
+		res := gopls(t, multi, "rename", "-diff", "-pos=a/a.go:4:2", "renamedLocal")
+		res.checkExit(true)
+		res.checkStdout(regexp.QuoteMeta("-\tlocalVar := 1"))
+		res.checkStdout(regexp.QuoteMeta("+\trenamedLocal := 1"))
+		res.checkStdout(regexp.QuoteMeta("-\t_ = localVar"))
+		res.checkStdout(regexp.QuoteMeta("+\t_ = renamedLocal"))
+	}
+
+	// -pos file scope with symbol target, -w, and -json (writes to disk, pure JSON stdout).
+	{
+		res := gopls(t, multi, "rename", "-w", "-d", "-json", "-pos=a/a.go", "OldFunc", "NewFunc")
+		res.checkExit(true)
+		var got cmd.TransformationJSON
+		if res.toJSON(&got) {
+			if !got.Applied {
+				t.Errorf("got Applied=false with -w, want true")
+			}
+			if len(got.Edits) != 2 {
+				t.Fatalf("got edits for %d files, want 2: %+v", len(got.Edits), got.Edits)
+			}
+		}
+		checkContent(t, aFile, "package a\n\nfunc NewFunc() {\n\tlocalVar := 1\n\t_ = localVar\n}\n")
+		checkContent(t, bFile, "package b\n\nimport \"example.com/a\"\n\nfunc Caller() {\n\ta.NewFunc()\n}\n")
 	}
 }
 
@@ -1405,7 +1586,7 @@ var _ = a.Foo()
 		tree := writeTree(t, archive)
 		res := gopls(t, tree, "move_decl", "example.com/a.Foo")
 		res.checkExit(false)
-		res.checkStderr(regexp.QuoteMeta(`move_decl expects 2 arguments (move target, destination file)`))
+		res.checkStderr(regexp.QuoteMeta(`move_decl expects at least 2 arguments (move target(s), destination file)`))
 	}
 	// resolve target error
 	{
@@ -1488,6 +1669,136 @@ func useBar() int { return e.Bar() }
 		checkContent(t, filepath.Join(tree, "e/e.go"), `package e
 
 func Bar() int { return 2 }
+`)
+	}
+	// several targets: Foo (with its dependency helper) and Bar both move,
+	// and references to them are updated.
+	{
+		tree := writeTree(t, archive)
+		res := gopls(t, tree, "move_decl", "example.com/a.Foo", "example.com/a.Bar", "d/d.go")
+		res.checkExit(true)
+		checkContent(t, filepath.Join(tree, "a/a.go"), `package a
+
+`)
+		checkContent(t, filepath.Join(tree, "a/b.go"), `package a
+
+import "example.com/d"
+
+func useBar() int { return d.Bar() }
+
+`)
+		checkContent(t, filepath.Join(tree, "d/d.go"), `package d
+
+func Foo() int { return helper() }
+
+func helper() int { return 1 }
+
+func Bar() int { return 2 }
+`)
+	}
+	// several targets must be declared in the same package
+	{
+		tree := writeTree(t, `
+-- go.mod --
+module example.com
+go 1.18
+
+-- a/a.go --
+package a
+
+func A() {}
+
+-- b/b.go --
+package b
+
+func B() {}
+`)
+		res := gopls(t, tree, "move_decl", "example.com/a.A", "example.com/b.B", "c/c.go")
+		res.checkExit(false)
+		res.checkStderr("cannot move declarations from more than one package")
+	}
+	// several targets in different files of the same package: useBar (in
+	// b.go) brings its dependency Bar (in a.go) along.
+	{
+		tree := writeTree(t, archive)
+		res := gopls(t, tree, "move_decl", "example.com/a.Foo", "example.com/a.useBar", "d/d.go")
+		res.checkExit(true)
+		checkContent(t, filepath.Join(tree, "a/a.go"), `package a
+
+`)
+		checkContent(t, filepath.Join(tree, "a/b.go"), `package a
+
+`)
+		checkContent(t, filepath.Join(tree, "d/d.go"), `package d
+
+func Foo() int { return helper() }
+
+func helper() int { return 1 }
+
+func Bar() int { return 2 }
+
+func useBar() int { return Bar() }
+`)
+	}
+	// several targets in a non-test file and an internal test file of the
+	// same package: both belong to the test variant "a [a.test]".
+	{
+		tree := writeTree(t, `
+-- go.mod --
+module example.com
+go 1.18
+
+-- a/a.go --
+package a
+
+func Normal() int { return 1 }
+
+-- a/a_test.go --
+package a
+
+import "testing"
+
+func helper() int { return Normal() + 1 }
+
+func TestHelper(t *testing.T) { _ = helper() }
+`)
+		res := gopls(t, tree, "move_decl", "example.com/a.Normal", "example.com/a.helper", "a/dest_test.go")
+		res.checkExit(true)
+		checkContent(t, filepath.Join(tree, "a/dest_test.go"), `package a
+
+func Normal() int { return 1 }
+
+func helper() int { return Normal() + 1 }
+`)
+	}
+	// method target
+	{
+		const methods = `
+-- go.mod --
+module example.com
+go 1.18
+
+-- a/a.go --
+package a
+
+type T struct{}
+
+func (T) M() int { return 1 }
+
+func (T) N() int { return 2 }
+`
+		// To another package, the method brings its receiver type, and the
+		// type brings its other methods.
+		tree := writeTree(t, methods)
+		res := gopls(t, tree, "move_decl", "example.com/a.T.M", "d/d.go")
+		res.checkExit(true)
+		checkContent(t, filepath.Join(tree, "d/d.go"), `package d
+
+type T struct{}
+
+func (T) M() int { return 1 }
+
+func (T) N() int { return 2 }
 `)
 	}
 }
