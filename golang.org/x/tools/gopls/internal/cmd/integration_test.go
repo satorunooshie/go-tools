@@ -1122,26 +1122,26 @@ func oldname() {}
 	}
 	// in 'package' keyword
 	{
-		res := gopls(t, tree, "rename", "a.go:1:3", "newname")
+		res := gopls(t, tree, "rename", "-pos=a.go:1:3", "newname")
 		res.checkExit(false)
 		res.checkStderr("no identifier found")
 	}
 	// in 'package' identifier
 	{
-		res := gopls(t, tree, "rename", "a.go:1:9", "newname")
+		res := gopls(t, tree, "rename", "-pos=a.go:1:9", "newname")
 		res.checkExit(false)
 		res.checkStderr(`cannot rename package: module path .* same as the package path, so .* no effect`)
 	}
-	// success, func oldname (and -diff) via position shorthand
+	// success, func oldname (and -diff) via -pos
 	{
-		res := gopls(t, tree, "rename", "-diff", "a.go:2:9", "newname")
+		res := gopls(t, tree, "rename", "-diff", "-pos=a.go:2:9", "newname")
 		res.checkExit(true)
 		res.checkStdout(regexp.QuoteMeta("-func oldname() {}"))
 		res.checkStdout(regexp.QuoteMeta("+func newname() {}"))
 	}
 	// default (no write/output flags) emits unified diff instead of whole files
 	{
-		res := gopls(t, tree, "rename", "a.go:2:9", "newname")
+		res := gopls(t, tree, "rename", "-pos=a.go:2:9", "newname")
 		res.checkExit(true)
 		res.checkStdout(regexp.QuoteMeta("-func oldname() {}"))
 		res.checkStdout(regexp.QuoteMeta("+func newname() {}"))
@@ -1154,24 +1154,24 @@ func oldname() {}
 		res.checkStderr("expects 1 argument")
 	}
 	{
-		res := gopls(t, tree, "rename", "-pos=a.go:2:9", "a.go:2:9", "newname")
-		res.checkExit(false)
-		res.checkStderr("cannot specify both -pos and a position argument")
-	}
-	{
-		res := gopls(t, tree, "rename", "-pkg=example.com", "a.go:2:9", "newname")
-		res.checkExit(false)
-		res.checkStderr("cannot use -pkg with a position argument")
-	}
-	{
 		res := gopls(t, tree, "rename", "-pkg=example.com", "-pos=a.go:2:9", "newname")
 		res.checkExit(false)
-		res.checkStderr("cannot use -pkg with -pos without a target symbol")
+		res.checkStderr("cannot use -pkg with -pos")
 	}
 	{
-		res := gopls(t, tree, "rename", "a.go:", "newname")
+		res := gopls(t, tree, "rename", "-pos=a.go", "newname")
 		res.checkExit(false)
-		res.checkStderr("invalid span")
+		res.checkStderr("-pos without a target symbol requires line:col or #offset coordinates")
+	}
+	{
+		res := gopls(t, tree, "rename", "-pos=a.go:2:9-12", "newname")
+		res.checkExit(false)
+		res.checkStderr("-pos without a target symbol must be a single point, not a range")
+	}
+	{
+		res := gopls(t, tree, "rename", "-pos=a.go:", "newname")
+		res.checkExit(false)
+		res.checkStderr("missing position after ':'")
 	}
 
 	// Symbol-addressed, -pos, and -json rename across packages.
@@ -2089,7 +2089,22 @@ func Caller2() {
 	{
 		res := gopls(t, tree, "incoming-calls")
 		res.checkExit(false)
-		res.checkStderr(regexp.QuoteMeta(`incoming-calls expects 1 argument (target)`))
+		res.checkStderr(regexp.QuoteMeta(`incoming-calls expects 1 argument (target), or 0 arguments with -pos`))
+	}
+	{
+		res := gopls(t, tree, "incoming-calls", "-pos=a/a.go")
+		res.checkExit(false)
+		res.checkStderr(regexp.QuoteMeta(`-pos without a target symbol requires line:col or #offset coordinates`))
+	}
+	{
+		res := gopls(t, tree, "incoming-calls", "-pos=a/a.go:9:6-12")
+		res.checkExit(false)
+		res.checkStderr(regexp.QuoteMeta(`-pos without a target symbol must be a single point, not a range`))
+	}
+	{
+		res := gopls(t, tree, "incoming-calls", "-pkg=example.com/a", "-pos=a/a.go:9:6")
+		res.checkExit(false)
+		res.checkStderr(regexp.QuoteMeta(`cannot use -pkg with -pos`))
 	}
 	{
 		res := gopls(t, tree, "outgoing-calls", "-context=-1", "example.com/a.Target")
@@ -2105,6 +2120,29 @@ func Caller2() {
 		res := gopls(t, tree, "incoming-calls", "example.com/a.MyType")
 		res.checkExit(false)
 		res.checkStderr(`not a function`)
+	}
+
+	// incoming-calls and outgoing-calls with -pos and no target argument.
+	{
+		res := gopls(t, tree, "incoming-calls", "-pos=a/a.go:9:6")
+		res.checkExit(true)
+		res.checkStdout(
+			`a\.go:14:6-13 Caller1`,
+			`\t.*a\.go:15:2-8`,
+			`\t.*a\.go:16:2-8`,
+			`b\.go:5:6-13 Caller2`,
+			`\t.*b\.go:6:4-10`,
+		)
+	}
+	{
+		res := gopls(t, tree, "outgoing-calls", "-pos=a/a.go:9:6")
+		res.checkExit(true)
+		res.checkStdout(
+			`a\.go:5:6-13 HelperA`,
+			`\t.*a\.go:10:2-9`,
+			`a\.go:7:6-13 HelperB`,
+			`\t.*a\.go:11:2-9`,
+		)
 	}
 
 	// incoming-calls plain text with -pkg and multiple call sites.
@@ -2268,6 +2306,14 @@ func TestCommandLineErrors(t *testing.T) {
 			name:     "GlobalFlagAfterNestedSubcommand",
 			args:     []string{"remote", "debug", "-v"},
 			wantErrs: []string{`gopls remote debug: flag -v must be placed before subcommand debug \(after gopls\)`},
+		},
+		{
+			name: "NestedSubcommandCLIErrorPrintsLeafUsage",
+			args: []string{"remote", "debug", "a", "b"},
+			wantErrs: []string{
+				`expected at most 1 argument, got 2`,
+				`gopls \[flags\] remote debug \[host:port\]`,
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
