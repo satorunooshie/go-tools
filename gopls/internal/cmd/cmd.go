@@ -364,8 +364,9 @@ func (app *application) featureCommands() []command {
 		&semanticToken{app: app},
 		&signature{app: app},
 		&stats{app: app},
+		&subTypes{TypeHierarchyFlags: TypeHierarchyFlags{app: app}},
+		&superTypes{TypeHierarchyFlags: TypeHierarchyFlags{app: app}},
 		&symbols{app: app},
-
 		&workspaceSymbol{app: app},
 	}
 }
@@ -458,6 +459,7 @@ func (app *application) connect(ctx context.Context) (*cli, *cache.Session, erro
 		return nil, nil, err
 	}
 	cli.conn = jsonConn
+	cli.wd = root
 	return cli, sess, nil
 }
 
@@ -555,6 +557,7 @@ type cli struct {
 	*client
 	server protocol.Server
 	conn   jsonrpc2.Conn // non-nil in -remote mode; used for raw RPC in lsp.go
+	wd     string        // working directory captured at connect time
 }
 
 // cmdFile represents an open file in the gopls command LSP client.
