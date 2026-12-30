@@ -628,6 +628,134 @@ func f1(i int) int { return i + 1 }`,
 				`func _() { f(F(f1))  }`,
 				`func _() { print(F(f1), F(f1)) }`,
 			},
+			{
+				"Conversions to type parameters are not duplicable.",
+				`func f(x any) { print(x, x) }`,
+				`func _[T ~[]byte](s string) { f(T(s)) }`,
+				`func _[T ~[]byte](s string) {
+	var x any = T(s)
+	print(x, x)
+}`,
+			},
+			{
+				"Conversions from string-constrained type parameters to byte slice are not duplicable.",
+				`func f(b []byte) { print(b, b) }`,
+				`func _[S ~string](s S) { f([]byte(s)) }`,
+				`func _[S ~string](s S) {
+	b := []byte(s)
+	print(b, b)
+}`,
+			},
+			{
+				"Conversions of calls are not duplicable.",
+				`func f(i int) { print(i, i) }; func g() int { return 1 }`,
+				`func _() { f(int(g())) }`,
+				`func _() {
+	i := int(g())
+	print(i, i)
+}`,
+			},
+			{
+				"Conversions of allocations are not duplicable.",
+				`func f(x any) { print(x, x) }`,
+				`func _() { f(any(new(int))) }`,
+				`func _() {
+	x := any(new(int))
+	print(x, x)
+}`,
+			},
+			{
+				"Conversions of non-duplicable string literals are not duplicable.",
+				`func f(s S) { print(s, s) }; type S string`,
+				`func _() { f(S("hi")) }`,
+				`func _() {
+	s := S("hi")
+	print(s, s)
+}`,
+			},
+		})
+	})
+
+	t.Run("selectors", func(t *testing.T) {
+		runTests(t, []testcase{
+			{
+				"Direct field selections on values are duplicable.",
+				`func f(x int) { print(x, x) }; type S struct { x int }`,
+				`func _(s S) { f(s.x) }`,
+				`func _(s S) { print(s.x, s.x) }`,
+			},
+			{
+				"Nested direct field selections on values are duplicable.",
+				`func f(x int) { print(x, x) }; type A struct { x int }; type S struct { a A }`,
+				`func _(s S) { f(s.a.x) }`,
+				`func _(s S) { print(s.a.x, s.a.x) }`,
+			},
+			{
+				"Field selections through a pointer are not duplicable.",
+				`func f(x int) { print(x, x) }; type S struct { x int }`,
+				`func _(p *S) { f(p.x) }`,
+				`func _(p *S) {
+	x := p.x
+	print(x, x)
+}`,
+			},
+			{
+				"Field selections on a dereferenced pointer are not duplicable.",
+				`func f(x int) { print(x, x) }; type S struct { x int }`,
+				`func _(p *S) { f((*p).x) }`,
+				`func _(p *S) {
+	x := (*p).x
+	print(x, x)
+}`,
+			},
+			{
+				"Nested field selections through an inner pointer are not duplicable.",
+				`func f(x int) { print(x, x) }; type A struct { x int }; type S struct { a A }`,
+				`func _(p *S) { f(p.a.x) }`,
+				`func _(p *S) {
+	x := p.a.x
+	print(x, x)
+}`,
+			},
+			{
+				"Field selections on calls are not duplicable.",
+				`func f(x int) { print(x, x) }; type S struct { x int }; func g() S { return S{} }`,
+				`func _() { f(g().x) }`,
+				`func _() {
+	x := g().x
+	print(x, x)
+}`,
+			},
+			{
+				"Method values on calls are not duplicable.",
+				`func f(m func()) { print(m, m) }; type S struct{}; func (S) m() {}; func g() S { return S{} }`,
+				`func _() { f(g().m) }`,
+				`func _() {
+	m := g().m
+	print(m, m)
+}`,
+			},
+			{
+				"Field selections on non-empty struct literals are not duplicable.",
+				`func f(x int) { print(x, x) }; type S struct { x int }`,
+				`func _() { f(S{x: 1}.x) }`,
+				`func _() {
+	x := S{x: 1}.x
+	print(x, x)
+}`,
+			},
+			{
+				"Method expressions are duplicable.",
+				`func f(m func(S)) { print(m, m) }; type S struct{}; func (S) m() {}`,
+				`func _() { f(S.m) }`,
+				`func _() { print(S.m, S.m) }`,
+			},
+			{
+				"Pointer method expressions are duplicable.",
+				`func f(m func(*S)) { print(m, m) }; type S struct{}; func (*S) m() {}`,
+				`func _() { f((*S).m) }`,
+				`func _() { print((*S).m, (*S).m) }`,
+			},
 		})
 	})
 }
@@ -824,6 +952,15 @@ func TestSubstitution(t *testing.T) {
 	x := y
 	_ = func() { y := 1; print(y); print(x) }
 }`,
+		},
+		{
+			// This case is only effective while the b in f(b, a) and
+			// the b in g(a, b) are at the same offset in their files.
+			// See golang/go#84359.
+			"Argument has same position as a parameter reference.",
+			`func f(a, b int) int { return g(a, b) }; func g(a, b int) int { return a - b }`,
+			`func test(a, b int) int { return f(b, a) }`,
+			`func test(a, b int) int { return g(b, a) }`,
 		},
 	})
 }
@@ -2149,6 +2286,11 @@ func runTests(t *testing.T, tests []testcase) {
 				return src
 			}
 
+			// Parse caller file first, so that its positions, like those of the
+			// callee once it is reparsed by Inline, start from 1 and may coincide.
+			callerContent := addPackageClause(test.caller)
+			callerFile := mustParse("caller.go", callerContent)
+
 			// Parse callee file and find first func decl named f.
 			calleeContent := addPackageClause(test.callee)
 			calleeFile := mustParse("callee.go", calleeContent)
@@ -2162,10 +2304,6 @@ func runTests(t *testing.T, tests []testcase) {
 			if decl == nil {
 				t.Fatalf("declaration of func %s not found: %s", funcName, test.callee)
 			}
-
-			// Parse caller file.
-			callerContent := addPackageClause(test.caller)
-			callerFile := mustParse("caller.go", callerContent)
 
 			// Type check both files as one package.
 			info := &types.Info{
